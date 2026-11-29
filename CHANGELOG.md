@@ -6,6 +6,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 The sections below were prepared after the last npm release and have not been published.
 
+### Security
+
+- A rejected numeric setting no longer echoes its value to stderr; the warning names the setting, the limit and the default used. `test/log-privacy.test.ts` plants a name, a phone, an email, an address, a message body and a key through every tool and every setting, and finds none of them in stdout or stderr (app standard ALL-5).
+
 ### Fixed since the 2.0.0 notes
 
 `serverInfo.version` now reports 2.0.0; it had stayed at 1.2.0. `test/version.test.ts` holds it equal to `package.json` and `manifest.json`.

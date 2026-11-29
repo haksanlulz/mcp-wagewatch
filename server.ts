@@ -177,7 +177,7 @@ function envInt(name: string, fallback: number, min: number): number {
     if (!warnedEnv.has(seen)) {
       warnedEnv.add(seen);
       console.error(
-        `mcp-wagewatch: ignoring ${name}=${JSON.stringify(raw)} (expected a whole number >= ${min}); using ${fallback}.`,
+        JSON.stringify({ event: "invalid_env", setting: name, min, fallback }),
       );
     }
     return fallback;
