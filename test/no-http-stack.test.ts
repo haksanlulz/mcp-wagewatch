@@ -36,22 +36,43 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const TRANSPORT_IMPORT = /@modelcontextprotocol\/sdk\/server\/(\w+)\.js/g;
 const ALLOWED_TRANSPORTS = new Set(["stdio", "index"]);
 
+/** Every HTTP-stack import in one source text: static, side-effect or dynamic. */
+function httpImports(f: string, src: string): string[] {
+  const offenders: string[] = [];
+  for (const m of src.matchAll(TRANSPORT_IMPORT)) {
+    if (!ALLOWED_TRANSPORTS.has(m[1])) offenders.push(`${f}: ${m[0]}`);
+  }
+  // The HTTP transports are also reachable by these names. `import("x")` is
+  // the shape the earlier hook-based version of this test missed, so it is
+  // matched here as well as `from "x"` and a bare `import "x"`.
+  for (const bad of ["streamableHttp", "sse", "express", "hono"]) {
+    if (new RegExp(`(from|import)\\s*\\(?\\s*["'][^"']*${bad}`, "i").test(src)) {
+      offenders.push(`${f}: imports ${bad}`);
+    }
+  }
+  return offenders;
+}
+
 describe("dependency surface", () => {
   it("imports only the stdio transport, never an HTTP one", () => {
     const offenders: string[] = [];
     for (const f of ["index.ts", "server.ts"]) {
-      const src = readFileSync(join(ROOT, f), "utf8");
-      for (const m of src.matchAll(TRANSPORT_IMPORT)) {
-        if (!ALLOWED_TRANSPORTS.has(m[1])) offenders.push(`${f}: ${m[0]}`);
-      }
-      // The HTTP transports are also reachable by these names.
-      for (const bad of ["streamableHttp", "sse", "express", "hono"]) {
-        if (new RegExp(`from ["'][^"']*${bad}`, "i").test(src)) {
-          offenders.push(`${f}: imports ${bad}`);
-        }
-      }
+      offenders.push(...httpImports(f, readFileSync(join(ROOT, f), "utf8")));
     }
     expect(offenders).toEqual([]);
+  });
+
+  it("the import check can fail: it flags static, side-effect and dynamic HTTP imports", () => {
+    for (const src of [
+      'import { Hono } from "hono";',
+      'import "express";',
+      'const { Hono } = await import("hono");',
+      "const app = (await import('express')).default;",
+      'await import("@modelcontextprotocol/sdk/server/streamableHttp.js");',
+    ]) {
+      expect(httpImports("planted.ts", src), src).not.toEqual([]);
+    }
+    expect(httpImports("clean.ts", 'import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";')).toEqual([]);
   });
 
   it("declares exactly one runtime dependency", () => {
