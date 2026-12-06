@@ -134,8 +134,11 @@ interface QueryParams {
 // empty body for a zero-match filter, which is a real answer.
 //
 // Each attempt re-enters throttled(), so the spacing floor holds across retries,
-// and RETRY_DEADLINE_MS bounds total wall-clock because an MCP client has its own
-// call timeout.
+// and RETRY_DEADLINE_MS is a RETRY budget: once an attempt fails, no further
+// attempt starts unless it could finish (backoff + HTTP timeout) within 40s of
+// the first, because an MCP client has its own call timeout. It does not bound
+// time spent waiting in the throttle queue or a first attempt that succeeds;
+// work is never refused for having queued behind other calls.
 class HttpError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -460,6 +463,15 @@ function statuteBreakdown(row: Row): Array<Record<string, unknown>> {
         back_wages: backWages,
         employees_affected: employees,
         civil_penalty: penalty,
+        // FLSA back wages split by kind (WHISARD flsa_mw_bw_atp_amt,
+        // flsa_ot_bw_atp_amt, flsa_15a3_bw_atp_amt), so case_detail keeps them.
+        ...(prefix === "flsa"
+          ? {
+              minimum_wage_back_wages: num(row.flsa_mw_bw_atp_amt),
+              overtime_back_wages: num(row.flsa_ot_bw_atp_amt),
+              retaliation_15a3_back_wages: num(row.flsa_15a3_bw_atp_amt),
+            }
+          : {}),
       });
     }
   }
@@ -885,7 +897,7 @@ const TOOLS: Tool[] = [
     name: "back_wages_summary",
     description:
       "Aggregate total back wages, employees affected, civil penalties, and case count for an employer-name and/or state query. Computed client-side over up to " +
-      `${SUMMARY_CAP} largest matching cases by default, or page through up to 10000 with all_pages=true. Includes by_year totals, exact source employer identities, progress and explicit partial-data coverage. Optional inclusive date bounds and NAICS industry prefix. At least one of employer or state is required.`,
+      `${SUMMARY_CAP} largest matching cases by default, or page through up to 10000 with all_pages=true. Includes by_year totals, source employer identities (whitespace-trimmed), progress and explicit partial-data coverage. Optional inclusive date bounds and NAICS industry prefix. At least one of employer or state is required.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -929,7 +941,7 @@ const TOOLS: Tool[] = [
   {
     name: "top_cases",
     description:
-      "The largest WHD enforcement cases by back wages — nationally, in a state, and/or in a date " +
+      "The largest WHD enforcement cases by back wages (cases where a violation was found) — nationally, in a state, and/or in a date " +
       "window. No employer name needed: use it to see what wage enforcement looks like in an " +
       "industry or region, or to find the biggest recent actions.",
     inputSchema: {
@@ -1384,7 +1396,7 @@ async function backWagesSummary(args: Row, context?: { signal: AbortSignal; prog
           : {}),
       };
     })(),
-    identity_note: "Each group preserves the exact source legal name, trade name and address. Name matches are not proof of common ownership, affiliation or identity; totals may include unrelated similarly named businesses. Missing identity fields remain unknown.",
+    identity_note: "Each group preserves the source legal name, trade name and address, trimmed of surrounding whitespace (values that differ only by that whitespace share a group). Name matches are not proof of common ownership, affiliation or identity; totals may include unrelated similarly named businesses. Missing identity fields remain unknown.",
     by_year: annualCases(rows, partial),
     trend_coverage: {
       grouped_by: "findings_end_date",

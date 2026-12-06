@@ -73,6 +73,24 @@ describe("case_detail statute breakdown", () => {
   });
 });
 
+describe("case_detail FLSA subcategories", () => {
+  it("adds minimum-wage, overtime and 15(a)(3) back wages to the FLSA row", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse([{
+      ...BASE, flsa_violtn_cnt: 1, flsa_bw_atp_amt: 30, flsa_mw_bw_atp_amt: 10, flsa_ot_bw_atp_amt: 20, flsa_15a3_bw_atp_amt: 0,
+    }]));
+    const body = payload(await call("case_detail", { case_id: "1" }));
+    const flsa = body.statute_breakdown.find((s: any) => s.statute === "FLSA");
+    expect(flsa).toMatchObject({
+      back_wages: 30,
+      minimum_wage_back_wages: 10,
+      overtime_back_wages: 20,
+      retaliation_15a3_back_wages: 0,
+    });
+    // Only FLSA carries the subcategories.
+    expect(body.statute_breakdown.every((s: any) => s.statute === "FLSA" || !("overtime_back_wages" in s))).toBe(true);
+  });
+});
+
 describe("argument types", () => {
   it.each([
     ["employer_violations", { employer: { name: "Acme" } }],
