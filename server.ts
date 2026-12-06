@@ -203,16 +203,19 @@ function isRetryable(e: unknown): boolean {
   return true; // transport error or abort
 }
 
-async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+// `signal` is the caller's cancellation. It is checked before every attempt, so
+// a cancelled call sends no retry; the in-flight request is left to settle.
+async function withRetry<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const started = Date.now();
   const attempts = httpAttempts(); // read once: the ceiling cannot move mid-loop
   let last: unknown;
   for (let attempt = 0; attempt < attempts; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await fn();
     } catch (e) {
       last = e;
-      if (attempt === attempts - 1 || !isRetryable(e)) break;
+      if (attempt === attempts - 1 || !isRetryable(e) || signal?.aborted) break;
       const backoff = RETRY_BACKOFF_MS[attempt] ?? 2000;
       if (Date.now() - started + backoff + HTTP_TIMEOUT_MS > RETRY_DEADLINE_MS) break;
       await new Promise((r) => setTimeout(r, backoff));
@@ -221,12 +224,20 @@ async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
   throw last;
 }
 
+/** Every entry is a record object; anything else is not a row of this dataset. */
+function recordsOnly(rows: unknown[], json: unknown): Row[] {
+  if (rows.every((r) => r !== null && typeof r === "object" && !Array.isArray(r))) return rows as Row[];
+  throw new PermanentError(
+    "DOL API returned an unrecognized response: " + snippet(JSON.stringify(json)),
+  );
+}
+
 function extractRows(json: unknown): Row[] {
-  if (Array.isArray(json)) return json as Row[];
+  if (Array.isArray(json)) return recordsOnly(json, json);
   if (json && typeof json === "object") {
     const obj = json as Row;
     for (const key of ["data", "records", "results"]) {
-      if (Array.isArray(obj[key])) return obj[key] as Row[];
+      if (Array.isArray(obj[key])) return recordsOnly(obj[key] as unknown[], json);
     }
   }
   // Anything that is not an array and carries no known record array is an answer
@@ -243,7 +254,7 @@ function extractRows(json: unknown): Row[] {
   // A genuinely empty answer never reaches this function: dolGetOnce returns []
   // for a 204 before JSON.parse is called.
   throw new PermanentError(
-    "DOL API returned an unrecognized response: " + JSON.stringify(json).slice(0, 300),
+    "DOL API returned an unrecognized response: " + snippet(JSON.stringify(json)),
   );
 }
 
@@ -325,11 +336,11 @@ export function clearDolCache(): void {
   cache.clear();
 }
 
-async function dolGet(params: QueryParams): Promise<Row[]> {
+async function dolGet(params: QueryParams, signal?: AbortSignal): Promise<Row[]> {
   const key = JSON.stringify(params);
   const hit = cacheGet(key);
   if (hit) return hit;
-  const rows = await withRetry(() => dolGetOnce(params));
+  const rows = await withRetry(() => dolGetOnce(params), signal);
   cacheSet(key, rows);
   return rows;
 }
@@ -365,7 +376,7 @@ async function dolGetOnce(params: QueryParams): Promise<Row[]> {
   if (res.status === 204) return [];
 
   if (!res.ok) {
-    throw new HttpError(`DOL API request failed (HTTP ${res.status}): ${text.slice(0, 300).trim()}`, res.status);
+    throw new HttpError(`DOL API request failed (HTTP ${res.status}): ${snippet(text)}`, res.status);
   }
   if (text.trim() === "") {
     throw new PermanentError(`DOL API returned an empty HTTP ${res.status} response; no cases cannot be inferred from a missing body.`);
@@ -376,7 +387,7 @@ async function dolGetOnce(params: QueryParams): Promise<Row[]> {
   } catch {
     // Auth failures come back as a plain-text sentence (e.g. "The API key is
     // either incorrect or missing..."), sometimes with a 200. Surface it clearly.
-    throw new PermanentError(`DOL API returned a non-JSON response: ${text.slice(0, 300).trim()}`);
+    throw new PermanentError(`DOL API returned a non-JSON response: ${snippet(text)}`);
   }
   return extractRows(json);
 }
@@ -387,10 +398,15 @@ async function dolGetOnce(params: QueryParams): Promise<Row[]> {
 
 /** Coerce an API value to a number (API may return numeric fields as strings). */
 function num(v: unknown): number | null {
-  if (typeof v !== "number" && typeof v !== "string") return null;
-  const cleaned = typeof v === "string" ? v.replace(/[$,]/g, "").trim() : v;
-  if (cleaned === "") return null;
-  const n = Number(cleaned);
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v !== "string") return null;
+  // A decimal, optionally signed, with an optional leading "$" and correctly
+  // grouped thousands. Stripping every "$" and "," and handing the rest to
+  // Number() read "1,2" as 12 and "0x10" as 16: invalid values must stay
+  // unknown, not become amounts.
+  const m = /^([+-]?)\$?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.exec(v.trim());
+  if (!m) return null;
+  const n = Number(m[1] + v.trim().slice(m[1].length).replace(/[$,]/g, ""));
   return Number.isFinite(n) ? n : null;
 }
 
@@ -432,7 +448,9 @@ function statuteBreakdown(row: Row): Array<Record<string, unknown>> {
 
     const violations = num(row[key]);
     const backWages = num(row[`${prefix}_bw_atp_amt`] ?? row[`${prefix}_bw_amt`]);
-    const employees = num(row[`${prefix}_ee_atp_cnt`] ?? row[`${prefix}_ee_cnt`]);
+    // Child labor has no employee column; its affected count is the minors
+    // found employed in violation (flsa_cl_minor_cnt, present on live rows).
+    const employees = num(row[`${prefix}_ee_atp_cnt`] ?? row[`${prefix}_ee_cnt`] ?? row[`${prefix}_minor_cnt`]);
     const penalty = num(row[`${prefix}_cmp_assd_amt`]);
 
     if ([violations, backWages, employees, penalty].some((x) => x != null && x !== 0)) {
@@ -525,6 +543,38 @@ function normState(v: unknown): string {
   return code;
 }
 
+/**
+ * A UTC midnight for a four-digit year. Date.UTC reads years 0-99 as 1900-1999,
+ * so "0099-01-01" failed the round trip below; setUTCFullYear takes the year as
+ * given.
+ */
+function utcDate(y: number, m: number, d: number): Date {
+  const at = new Date(0);
+  at.setUTCFullYear(y, m - 1, d);
+  return at;
+}
+
+/** True when y-m-d names a real calendar day (year 1 or later), with no rollover. */
+function isCalendarDate(y: number, m: number, d: number): boolean {
+  if (!(y >= 1)) return false;
+  const at = utcDate(y, m, d);
+  return at.getUTCFullYear() === y && at.getUTCMonth() + 1 === m && at.getUTCDate() === d;
+}
+
+/**
+ * A source date this code can compare: YYYY-MM-DD, optionally followed by a
+ * time, on a real calendar day. Anything else is unknown, so it stays out of
+ * the date range, the annual buckets and data_currency; an invalid string would
+ * otherwise sort as the newest date ("not-a-date" > "2024-...").
+ */
+function validSourceDate(v: unknown): string | null {
+  const s = str(v);
+  if (!s) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/.exec(s);
+  if (!m || !isCalendarDate(Number(m[1]), Number(m[2]), Number(m[3]))) return null;
+  return s;
+}
+
 /** Validate an optional ISO date (YYYY-MM-DD) that is also a real date, or throw. */
 function normDate(v: unknown, label: string): string | undefined {
   const s = str(v);
@@ -543,8 +593,7 @@ function normDate(v: unknown, label: string): string | undefined {
   // count 0. Require the date to survive a UTC round trip: that is the only
   // cheap test that no rollover happened.
   const [y, m, d] = s.split("-").map(Number);
-  const at = new Date(Date.UTC(y, m - 1, d));
-  if (at.getUTCFullYear() !== y || at.getUTCMonth() + 1 !== m || at.getUTCDate() !== d) {
+  if (!isCalendarDate(y, m, d)) {
     throw new Error(
       `${label} is not a real calendar date: ${JSON.stringify(v)}. Nothing was queried -- a rolled-over date ` +
         'would answer "no cases found" for a window you did not ask for.',
@@ -632,9 +681,13 @@ function nearestArg(key: string, accepted: string[]): string | null {
  * before this guard existed: top_cases {state:"NY", found_afer:"2024-01-01",
  * bogus_param:12345} returned 20 cases and no error.
  */
-function validateArgs(toolName: string, accepted: string[], args: Row): void {
+function validateArgs(toolName: string, properties: Record<string, unknown>, args: Row): void {
+  const accepted = Object.keys(properties);
   const unknown = Object.keys(args).filter((k) => !accepted.includes(k));
-  if (unknown.length === 0) return;
+  if (unknown.length === 0) {
+    validateArgTypes(toolName, properties, args);
+    return;
+  }
   const described = unknown.map((k) => {
     const near = nearestArg(k, accepted);
     return near ? `"${k}" (did you mean "${near}"?)` : `"${k}"`;
@@ -646,14 +699,38 @@ function validateArgs(toolName: string, accepted: string[], args: Row): void {
 }
 
 /**
+ * Reject an argument whose value does not fit its declared type.
+ *
+ * The handlers coerce with str() and num(), which turn an object into
+ * "[object Object]", an array into its joined text and a non-numeric limit into
+ * the default, so a wrongly typed value was answered as a different query.
+ * Null and blank stay "not given", as the handlers already treat them. A string
+ * argument also takes a number (a numeric case id is still that id).
+ */
+function validateArgTypes(toolName: string, properties: Record<string, unknown>, args: Row): void {
+  for (const [name, value] of Object.entries(args)) {
+    if (value == null || value === "") continue;
+    const type = (properties[name] as { type?: string } | undefined)?.type;
+    const ok =
+      type === "string" ? typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) :
+      type === "integer" ? (typeof value === "number" && Number.isFinite(value)) || (typeof value === "string" && num(value) != null) :
+      type === "boolean" ? typeof value === "boolean" :
+      true;
+    if (!ok) {
+      throw new Error(`${toolName}: ${name} must be ${type === "integer" ? "an integer" : `a ${type}`}; got ${JSON.stringify(value)}. Nothing was queried.`);
+    }
+  }
+}
+
+/**
  * Shift an ISO date (YYYY-MM-DD) by whole days, in UTC so month and year
  * rollover are the calendar's problem and not this function's.
  */
 function shiftIsoDate(iso: string, days: number): string {
   const [y, m, d] = iso.split("-").map(Number);
-  const at = new Date(Date.UTC(y, m - 1, d) + days * 86_400_000);
+  const at = new Date(utcDate(y, m, d).getTime() + days * 86_400_000);
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${at.getUTCFullYear()}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}`;
+  return `${String(at.getUTCFullYear()).padStart(4, "0")}-${pad(at.getUTCMonth() + 1)}-${pad(at.getUTCDate())}`;
 }
 
 /**
@@ -1106,6 +1183,15 @@ async function flaggedEmployers(args: Row): Promise<unknown> {
   };
 }
 
+/**
+ * A total JSON can carry. Infinity serializes as null, which would read as a
+ * missing value while missing_values says nothing is missing.
+ */
+function finiteTotal(n: number, label: string): number {
+  if (!Number.isFinite(n)) throw new Error(`The ${label} total overflowed; the source amounts are out of range. Nothing is reported.`);
+  return n;
+}
+
 /** Shared arithmetic for the whole query and its annual buckets. */
 function summarizeCases(rows: Row[]) {
   let totalBackWages = 0;
@@ -1124,16 +1210,16 @@ function summarizeCases(rows: Row[]) {
     else totalEmployees += employees;
     if (penalties == null) missing.civil_penalties++;
     else totalPenalties += penalties;
-    const start = str(row.findings_start_date);
-    const end = str(row.findings_end_date);
+    const start = validSourceDate(row.findings_start_date);
+    const end = validSourceDate(row.findings_end_date);
     if (start && (earliest == null || start < earliest)) earliest = start;
     if (end && (latest == null || end > latest)) latest = end;
   }
   return {
     case_count: rows.length,
-    total_back_wages: missing.back_wages ? null : Math.round(totalBackWages * 100) / 100,
-    total_employees_affected: missing.employees_affected ? null : totalEmployees,
-    total_civil_penalties: missing.civil_penalties ? null : Math.round(totalPenalties * 100) / 100,
+    total_back_wages: missing.back_wages ? null : finiteTotal(Math.round(totalBackWages * 100) / 100, "back wages"),
+    total_employees_affected: missing.employees_affected ? null : finiteTotal(totalEmployees, "employees affected"),
+    total_civil_penalties: missing.civil_penalties ? null : finiteTotal(Math.round(totalPenalties * 100) / 100, "civil penalties"),
     missing_values: missing,
     earliest_findings_start: earliest,
     latest_findings_end: latest,
@@ -1143,11 +1229,9 @@ function summarizeCases(rows: Row[]) {
 function annualCases(rows: Row[], partial: boolean) {
   const groups = new Map<number | null, Row[]>();
   for (const row of rows) {
-    const date = str(row.findings_end_date)?.slice(0, 10);
-    let year: number | null = null;
-    try {
-      if (date && normDate(date, "findings_end_date")) year = Number(date.slice(0, 4));
-    } catch { /* Unknown or impossible source dates stay in the undated bucket. */ }
+    // Unknown or impossible source dates stay in the undated bucket.
+    const date = validSourceDate(row.findings_end_date);
+    const year: number | null = date ? Number(date.slice(0, 4)) : null;
     const group = groups.get(year) ?? [];
     group.push(row);
     groups.set(year, group);
@@ -1234,7 +1318,7 @@ async function backWagesSummary(args: Row, context?: { signal: AbortSignal; prog
     while (fetched.length <= cap) {
       context?.signal.throwIfAborted();
       const limit = Math.min(500, cap + 1 - fetched.length);
-      const page = await dolGet({ limit, offset, filter, sort_by: "case_id", sort: "asc" });
+      const page = await dolGet({ limit, offset, filter, sort_by: "case_id", sort: "asc" }, context?.signal);
       context?.signal.throwIfAborted();
       for (const row of page) {
         const id = str(row.case_id);
@@ -1250,7 +1334,19 @@ async function backWagesSummary(args: Row, context?: { signal: AbortSignal; prog
       offset += page.length;
     }
   } else {
-    fetched.push(...await dolGet({ limit: cap + 1, filter, sort_by: "bw_atp_amt", sort: "desc" }));
+    // One request, so paging cannot repeat a row; a repeated case id here is the
+    // source's. It is still summed once, and the answer says the source was
+    // inconsistent rather than claiming complete coverage.
+    const seen = new Set<string>();
+    for (const row of await dolGet({ limit: cap + 1, filter, sort_by: "bw_atp_amt", sort: "desc" }, context?.signal)) {
+      const id = str(row.case_id);
+      if (id && seen.has(id)) {
+        pagingIssue = "The source returned repeated case IDs; each case was counted once, but the response was inconsistent and may be incomplete.";
+        continue;
+      }
+      if (id) seen.add(id);
+      fetched.push(row);
+    }
   }
   const rows = fetched.slice(0, cap);
   const totals = summarizeCases(rows);
@@ -1293,7 +1389,7 @@ async function backWagesSummary(args: Row, context?: { signal: AbortSignal; prog
     trend_coverage: {
       grouped_by: "findings_end_date",
       complete_for_query: !partial,
-      note: (partial ? (args.all_pages === true ? "Only the retrieved subset is included; paging stopped at a bound or source inconsistency. " : "Only the largest matching cases are included, not a complete annual series. Narrow the date/industry query or raise max_cases before comparing years. ") : "All cases returned for this query are grouped by findings-end year. ") +
+      note: (partial ? (args.all_pages === true || !capped ? "Only the retrieved subset is included; paging stopped at a bound or source inconsistency. " : "Only the largest matching cases are included, not a complete annual series. Narrow the date/industry query or raise max_cases before comparing years. ") : "All cases returned for this query are grouped by findings-end year. ") +
         "These are findings-period end years, not enforcement or payment dates. A null year contains missing or invalid dates. An absent year is not an asserted zero. Missing amounts remain unknown within each year; employee counts are not unique people.",
     },
     note:
@@ -1431,9 +1527,7 @@ function newestFindingsDate(node: unknown): string | null {
   for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
     // ISO-8601 sorts lexicographically, so string compare IS date compare.
     const found =
-      FINDINGS_END_KEYS.has(key) && typeof value === "string" && value !== ""
-        ? value
-        : newestFindingsDate(value);
+      FINDINGS_END_KEYS.has(key) ? validSourceDate(value) : newestFindingsDate(value);
     if (found !== null && (max === null || found > max)) max = found;
   }
   return max;
@@ -1453,9 +1547,21 @@ function newestFindingsDate(node: unknown): string | null {
  */
 function redactSecrets(message: string): string {
   const key = process.env.DOL_API_KEY?.trim();
-  let out = message.replace(/([?&]X-API-KEY=)[^&\s"'<>]*/gi, "$1[redacted]");
+  // The whole outbound URL goes, not only its key parameter: it also carries
+  // the caller's filter_object, and the README promises no request URL at all.
+  let out = message.replace(/https?:\/\/apiprod\.dol\.gov[^\s"'<>]*/gi, "<DOL request URL [redacted]>");
+  out = out.replace(/([?&]X-API-KEY=)[^&\s"'<>]*/gi, "$1[redacted]");
   if (key) out = out.split(key).join("[redacted]");
   return out;
+}
+
+/**
+ * An upstream body or envelope cut down for an error message. Redacted BEFORE
+ * the cut: a key split by the 300-character boundary no longer matches the
+ * whole-key replacement, so cutting first let most of a key through.
+ */
+function snippet(text: string): string {
+  return redactSecrets(text).slice(0, 300).trim();
 }
 
 function withDataCurrency(result: unknown): unknown {
@@ -1521,7 +1627,7 @@ export function createServer(): Server {
     }
     try {
       const given = (args ?? {}) as Row;
-      validateArgs(name, Object.keys(tool.inputSchema.properties ?? {}), given);
+      validateArgs(name, (tool.inputSchema.properties ?? {}) as Record<string, unknown>, given);
       const result = name === "back_wages_summary" ? await backWagesSummary(given, {
         signal: extra.signal,
         progress: async (progress, total) => {

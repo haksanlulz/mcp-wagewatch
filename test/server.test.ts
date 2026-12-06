@@ -691,7 +691,9 @@ describe("back_wages_summary", () => {
     // Three rows come back for max_cases 2: the third is the probe row, and it
     // is what makes `capped` a statement about the data rather than about the
     // page being full.
-    fetchMock.mockResolvedValueOnce(jsonResponse({ data: [ROW_TYSON, ROW_SMALL, ROW_SMALL] }));
+    // The probe row is a distinct case: a repeated case id is summed once and
+    // reported as a source inconsistency, so it cannot stand in for a third case.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ data: [ROW_TYSON, ROW_SMALL, { ...ROW_SMALL, case_id: 7654322 }] }));
     const body = payload(await call("back_wages_summary", { employer: "tyson", max_cases: 2 }));
     expect(body.case_count).toBe(2); // the probe row is not summed
     expect(body.total_back_wages).toBe(155000.5); // 150000.5 + 5000, not 160000.5
@@ -842,7 +844,8 @@ describe("violations_by_state", () => {
       for (const falsy of [0, false]) {
         const res: any = await call(tool, { ...args, state: falsy });
         expect(res.isError, `${tool} should refuse state ${String(falsy)}`).toBe(true);
-        expect(res.content[1].text).toMatch(/2-letter/i);
+        // 0 reaches normState; false is refused earlier as the wrong type.
+        expect(res.content[1].text).toMatch(/2-letter|state must be a string/i);
       }
     }
     // An OMITTED state is still the national query it has always been, and an
