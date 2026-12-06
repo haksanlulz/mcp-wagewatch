@@ -107,22 +107,37 @@ ok(`no sources, tests or credential files; manifest advertises ${toolNames.lengt
 // PowerShell's Expand-Archive (.NET ZipFile) and `unzip` are other people's code.
 const extract = mkdtempSync(join(tmpdir(), "mcpb-"));
 try {
+  // A tool that is not installed (ENOENT) is "not available"; a tool that ran
+  // and refused the archive is a format failure, and must not fall through to
+  // our own reader and a PASS.
   let extracted = false;
   const unzip = spawnSync("unzip", ["-q", "-o", bundle, "-d", extract], { shell: false, encoding: "utf8" });
   if (unzip.status === 0) {
     extracted = true;
     ok("independent check: `unzip` read the bundle");
+  } else if (unzip.error?.code !== "ENOENT") {
+    fail(`independent unzip rejected the bundle (status ${unzip.status}): ${(unzip.stderr ?? String(unzip.error ?? "")).trim().slice(0, 300)}`);
   } else if (process.platform === "win32") {
+    // .NET's ZipFile reads the content whatever the extension. Expand-Archive
+    // refuses any file not named .zip, so it could never read a .mcpb. Paths go
+    // through the environment, not into the command text.
     const ps = spawnSync(
       "powershell",
-      ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${bundle}' -DestinationPath '${extract}' -Force`],
-      { shell: false, encoding: "utf8" },
+      [
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+          "[System.IO.Compression.ZipFile]::ExtractToDirectory($env:MCPB_PROBE_SRC, $env:MCPB_PROBE_DEST)",
+      ],
+      { shell: false, encoding: "utf8", env: { ...process.env, MCPB_PROBE_SRC: bundle, MCPB_PROBE_DEST: extract } },
     );
     if (ps.status === 0) {
       extracted = true;
-      ok("independent check: PowerShell Expand-Archive read the bundle");
+      ok("independent check: .NET ZipFile read the bundle");
+    } else if (ps.error?.code === "ENOENT") {
+      console.log("  --  no independent unzip available on this machine");
     } else {
-      console.log(`  --  no independent unzip available (${(ps.stderr ?? "").trim().slice(0, 200)})`);
+      fail(`.NET ZipFile rejected the bundle: ${(ps.stderr ?? "").trim().slice(0, 300)}`);
     }
   } else {
     console.log("  --  no independent unzip available on this machine");
@@ -163,6 +178,9 @@ try {
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "mcpb-probe", version: "1.0.0" } },
   });
   await new Promise((r) => setTimeout(r, 1200));
+  // The lifecycle a real client follows: initialized after the initialize
+  // response, then requests.
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
   send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   await new Promise((r) => setTimeout(r, 2000));
   child.kill();
@@ -207,7 +225,11 @@ try {
   }
   ok(`tools/list -> the six documented tools, matching manifest.tools`);
 
-  console.log("PASS — the bundle installs its key, starts, and serves its tools.");
+  console.log(
+    extracted
+      ? "PASS — the bundle installs its key, starts, and serves its tools."
+      : "PASS (format NOT independently confirmed: no unzip tool ran) — the bundle installs its key, starts, and serves its tools.",
+  );
 } finally {
   try {
     rmSync(extract, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

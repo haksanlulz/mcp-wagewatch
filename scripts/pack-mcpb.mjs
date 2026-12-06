@@ -15,7 +15,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeZip } from "./lib/zip.mjs";
 
@@ -52,6 +52,12 @@ function walk(dir, out = []) {
 const files = [];
 const add = (absolute) => {
   const name = relative(repo, absolute).split(sep).join("/");
+  // A dependency npm resolved from a parent directory's node_modules would get
+  // a "../" entry name: wrong bundle layout, and a path that extracts outside
+  // the target directory. Refuse rather than ship it.
+  if (name === ".." || name.startsWith("../") || isAbsolute(name)) {
+    fail(`refusing to bundle ${absolute}: it is outside the repository (a hoisted dependency?)`);
+  }
   files.push({ name, data: readFileSync(absolute) });
 };
 
@@ -71,6 +77,11 @@ const listed = spawnSync("npm", ["ls", "--omit=dev", "--parseable", "--all"], {
   encoding: "utf8",
   maxBuffer: 32 * 1024 * 1024,
 });
+// npm ls exits non-zero on a missing or invalid dependency and may still print
+// a partial list; a partial tree is not the production tree.
+if (listed.error || listed.status !== 0) {
+  fail(`npm ls failed (status ${listed.status}): ${(listed.stderr ?? String(listed.error ?? "")).trim().slice(0, 400)}`);
+}
 const depDirs = (listed.stdout ?? "")
   .split("\n")
   .map((l) => l.trim())

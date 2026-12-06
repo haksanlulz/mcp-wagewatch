@@ -6,7 +6,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Aggregate total back wages, employees affected, civil penalties, and case count for an employer-name and/or state query. Computed client-side over up to 1000 largest matching cases by default, or page through up to 10000 with all_pages=true. Includes by_year totals, exact source employer identities, progress and explicit partial-data coverage. Optional inclusive date bounds and NAICS industry prefix. At least one of employer or state is required.",
+    "description": "Aggregate total back wages, employees affected, civil penalties, and case count for an employer-name and/or state query. Computed client-side over up to 1000 largest matching cases by default, or page through up to 10000 with all_pages=true. Includes by_year totals, source employer identities (whitespace-trimmed), progress and explicit partial-data coverage. Optional inclusive date bounds and NAICS industry prefix. At least one of employer or state is required.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -140,7 +140,7 @@
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "The largest WHD enforcement cases by back wages — nationally, in a state, and/or in a date window. No employer name needed: use it to see what wage enforcement looks like in an industry or region, or to find the biggest recent actions.",
+    "description": "The largest WHD enforcement cases by back wages (cases where a violation was found) — nationally, in a state, and/or in a date window. No employer name needed: use it to see what wage enforcement looks like in an industry or region, or to find the biggest recent actions.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
