@@ -76,7 +76,11 @@ ok(`tarball is ${files.length} files, no sources or tests`);
 const dir = mkdtempSync(join(tmpdir(), "packprobe-"));
 try {
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "packprobe", version: "1.0.0", private: true }));
-  const inst = spawnSync("npm", ["install", "--silent", provided ? tgz : join(repo, tgz)], { cwd: dir, shell: true, encoding: "utf8" });
+  // shell: true joins argv with spaces and no quoting, so a tarball path with a
+  // space in it (a home directory, a supplied PACK_PROBE_TARBALL) reached npm
+  // as two arguments. Quote it.
+  const tarballArg = `"${provided ? tgz : join(repo, tgz)}"`;
+  const inst = spawnSync("npm", ["install", "--silent", tarballArg], { cwd: dir, shell: true, encoding: "utf8" });
   if (inst.status !== 0) fail(`cold install failed: ${inst.stderr?.slice(0, 400)}`);
   ok("installed into a clean project");
 
@@ -98,12 +102,22 @@ try {
   send({ jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "pack-probe", version: "1.0.0" } } });
   await new Promise((r) => setTimeout(r, 1200));
+  // The lifecycle a real client follows: initialized after the initialize
+  // response, then requests.
+  send({ jsonrpc: "2.0", method: "notifications/initialized" });
   send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   await new Promise((r) => setTimeout(r, 2000));
-  child.kill();
-  // Windows keeps a lock on the install dir until the child is really gone;
-  // without this wait, teardown throws EBUSY and masks the probe's own verdict.
-  await new Promise((r) => { child.once("exit", r); setTimeout(r, 3000); });
+  // Shut the server down through its own transport: closing stdin ends a stdio
+  // server. child.kill() alone kills the SHELL this was spawned through, and on
+  // Windows the server under it kept running and holding the install dir, so
+  // teardown's rmSync failed quietly and left the directory behind.
+  const exited = new Promise((r) => child.once("exit", r));
+  const within = (ms) => Promise.race([exited.then(() => true), new Promise((r) => setTimeout(() => r(false), ms))]);
+  child.stdin.end();
+  if (!(await within(5000))) {
+    child.kill();
+    await within(3000);
+  }
 
   const msgs = out.split("\n").filter(Boolean)
     .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
