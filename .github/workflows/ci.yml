@@ -20,12 +20,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Node 18 is EOL and vitest 4 pulls rolldown/vite 8, which require
-        # ^20.19.0 || >=22.12.0 — `npm ci` cannot even install there. The dev
-        # toolchain's floor is not the PUBLISHED package's floor, though: the
-        # tarball ships dist/ plus the MCP SDK and nothing else, so the consumer
-        # channel is proven separately in the package job below.
-        node: ["20", "22"]
+        # The dev toolchain's own engines decide this matrix: vitest 5 declares
+        # ^22.12.0 || ^24.0.0 || >=26.0.0, so Node 20 ran it as an unsupported
+        # engine (npm warned EBADENGINE). The dev toolchain's floor is not the
+        # PUBLISHED package's floor, though: the tarball ships dist/ plus the
+        # MCP SDK and nothing else, so Node 18 and 20 are proven separately in
+        # the consume job below.
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -54,7 +55,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
       - run: npm ci
       - run: npm run verify:pack
